@@ -1,20 +1,33 @@
 # CHANGELOG
 
-## 0.5.2
+## 0.5.3
+
+### Fixes
+
+* Fix missing solutions when a named list wildcard is used many times, e.g: `["*a", "*a", "@x"]`.
+* Fix lambdas used as elements of a sequence, e.g: `[..., "@x", lambda x: x + 1, ...]`.
+* Fix types used directly as matchers, e.g: `match(A)["x": int]`.
+* `@` on a name that is already bound now checks that the values are equal, as `"@x"` does, instead of overwriting it.
+* The order of the properties in a pattern has no impact anymore on lambdas and on `is_not("@x")`.
+* `is_not(lambda ...)` now waits for the variables of the lambda.
+* Fix `|` between list patterns on a property. Mixing a list pattern and another pattern is refused inside `is_not(...)`, `@` or a lambda, as it is ambiguous.
+
+
+## 0.5.2
 
 ### Fixes
 
 * Fix issue in the regex matcher where `None` was actually used as target for the regex.
 
 
-## 0.5.1
+## 0.5.1
 
 ### Fixes
 
 * Fix issue in the dict matcher, the path were badly interpreted.
 
 
-## 0.5.0
+## 0.5.0
 
 ### Features
 
@@ -26,7 +39,7 @@
 
 
 
-## 0.4.0
+## 0.4.0
 
 ### Features
 
@@ -37,7 +50,7 @@
 * Fix issue with matcher wrappers and collections. When a container matcher (`SaveNodeMatcher` or `NotMatcher`) is used, it needs to be considered as a collection matcher only if the matcher it wrapps is a collection matcher.
 
 
-### Misc.
+### Misc.
 
 * More tests
 

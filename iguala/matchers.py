@@ -24,8 +24,8 @@ class MatcherResult:
             )
             for c in self.contexts:
                 for bc in c.delayed_matchers:
-                    missing_vars = set(bc.matcher.vars) - set(c.bindings)
-                    code = bc.matcher.fun.__code__
+                    missing_vars = set(bc.vars) - set(c.bindings)
+                    code = bc.fun.__code__
                     file = code.co_filename
                     line = code.co_firstlineno
                     print(
@@ -66,13 +66,11 @@ class Context(MutableMapping):
 
     def __setitem__(self, key, value):
         self.bindings[key] = value
-        ctx = []
         for gencontext in tuple(self.delayed_matchers):
             if gencontext.can_execute(self):
-                ctx.extend(gencontext.execute(self))
                 self.delayed_matchers.remove(gencontext)
-        if any(not c.is_match for c in ctx):
-            self.is_match = property(lambda self: False)
+                if not any(c.is_match for c in gencontext.execute(self)):
+                    self.is_match = not self.truth
 
     def __delitem__(self, key):
         del self.bindings[key]
@@ -91,6 +89,9 @@ class Context(MutableMapping):
     def is_match(self, value):
         self._is_match = value
 
+    def delayed_since(self, origin):
+        return [d for d in self.delayed_matchers if d not in origin.delayed_matchers]
+
     def copy(self):
         instance = self.__class__(self.truth)
         instance.bindings.update(self.bindings)
@@ -106,8 +107,22 @@ class Matcher:
     def is_collection_matcher(self) -> bool:
         return False
 
-    def matches_whole_collection(self, context) -> bool:
+    def matches_whole_collection(self, context):
         return self.is_collection_matcher
+
+    def is_premature(self, context) -> bool:
+        return False
+
+    def match_values(self, values, context):
+        whole = self.matches_whole_collection(context)
+        if whole is None:
+            raise TypeError(
+                "'|' between a list pattern and another pattern is ambiguous inside "
+                "is_not(...), '@' or a lambda, apply them to each side of the '|'"
+            )
+        if whole:
+            return self.match_context(values, context.copy())
+        return flat([self.match_context(v, context.copy()) for v in values])
 
     @property
     def is_list_wildcard(self):
@@ -161,12 +176,20 @@ class SaveNodeMatcher(Matcher):
     def matches_whole_collection(self, context):
         return self.matcher.matches_whole_collection(context)
 
+    def is_premature(self, context):
+        return self.matcher.is_premature(context)
+
     @property
     def is_list_wildcard(self):
         return self.matcher.is_list_wildcard
 
     def match_context(self, obj, context):
-        context[self.alias] = obj
+        if self.alias not in context:
+            context[self.alias] = obj
+        elif context[self.alias] != obj:
+            context.is_match = False
+        if not context.is_match:
+            return [context]
         return self.matcher.match_context(obj, context)
 
 
@@ -202,11 +225,28 @@ class NotMatcher(Matcher):
     def matches_whole_collection(self, context):
         return self.matcher.matches_whole_collection(context)
 
+    def is_premature(self, context):
+        return (
+            isinstance(self.matcher, WildcardMatcher)
+            and not self.matcher.is_anonymous
+            and self.matcher.alias not in context
+        )
+
     def match_context(self, obj, context):
         truth = not context.truth
+        origin = context.copy()
         contexts = self.matcher.match_context(obj, context)
         if not contexts:
             return [context]
+        matches = [c for c in contexts if c.is_match]
+        if matches and all(c.delayed_since(origin) for c in matches):
+            delayed = [(c, d) for c in matches for d in c.delayed_since(origin)]
+            missing_vars = {v for c, d in delayed for v in d.vars if v not in c}
+            fun = delayed[0][1].fun
+            origin.delayed_matchers.append(
+                BoundMatcherGenerator(self, obj, missing_vars, fun)
+            )
+            return [origin]
         contexts = [c for c in contexts if c.is_match is truth]
         for c in contexts:
             c.is_match = not truth
@@ -218,6 +258,17 @@ class OrMatcher(Matcher):
         self.left = left
         self.right = right
 
+    def matches_whole_collection(self, context):
+        left = self.left.matches_whole_collection(context)
+        right = self.right.matches_whole_collection(context)
+        return left if left == right else None
+
+    def match_values(self, values, context):
+        if self.matches_whole_collection(context) is not None:
+            return super().match_values(values, context)
+        left_contexts = self.left.match_values(values, context)
+        return left_contexts + self.right.match_values(values, context)
+
     def match_context(self, obj, context):
         left_contexts = self.left.match_context(obj, context.copy())
         right_contexts = self.right.match_context(obj, context.copy())
@@ -227,24 +278,38 @@ class OrMatcher(Matcher):
 class KeyValueMatcher:
     def match_context(self, obj, context):
         context.is_match = True
-        new_contexts = [context]
-        for path, matcher in self.properties:
-            results = []
-            for context in new_contexts:
-                if matcher.matches_whole_collection(context):
-                    cpy = context.copy()
-                    results.extend(matcher.match_context(path.resolve_from(obj), cpy))
-                else:
-                    results.extend(
-                        flat(
-                            [
-                                matcher.match_context(o, context.copy())
-                                for o in path.resolve_from(obj)
-                            ]
-                        )
-                    )
-            new_contexts = [c for c in results if c.is_match]
-        return new_contexts
+        return self.match_properties(obj, context, list(self.properties))
+
+    def is_premature(self, context):
+        return any(matcher.is_premature(context) for _, matcher in self.properties)
+
+    def match_properties(self, obj, context, properties):
+        if not properties:
+            return [context]
+        fallback = None
+        for i, (path, matcher) in enumerate(properties):
+            if matcher.is_premature(context):
+                continue
+            contexts = self.match_property(obj, context, path, matcher)
+            if not any(c.delayed_since(context) for c in contexts):
+                break
+            fallback = fallback or (i, contexts)
+        else:
+            attempts = (
+                (i, self.match_property(obj, context, *prop))
+                for i, prop in enumerate(properties)
+            )
+            i, contexts = fallback or next((a for a in attempts if a[1]), (0, []))
+        remaining = properties[:i] + properties[i + 1 :]
+        return [
+            result
+            for c in contexts
+            for result in self.match_properties(obj, c, remaining)
+        ]
+
+    def match_property(self, obj, context, path, matcher):
+        contexts = matcher.match_values(path.resolve_from(obj), context)
+        return [c for c in contexts if c.is_match]
 
 
 class ObjectMatcher(KeyValueMatcher, Matcher):
@@ -302,7 +367,9 @@ class LambdaBasedMatcher(Matcher):
         try:
             kwargs = {k: context[k] for k in self.vars}
         except KeyError:
-            context.delayed_matchers.append(BoundMatcherGenerator(self, context, obj))
+            context.delayed_matchers.append(
+                BoundMatcherGenerator(self, obj, self.vars, self.fun)
+            )
             return [context]
         if self.has_self:
             kwargs[self.__self__] = obj
@@ -327,13 +394,14 @@ class ConditionalMatcher(LambdaBasedMatcher):
 
 
 class BoundMatcherGenerator:
-    def __init__(self, matcher, context, self_object):
+    def __init__(self, matcher, self_object, vars, fun):
         self.matcher = matcher
-        self.context = context
         self.self_object = self_object
+        self.vars = vars
+        self.fun = fun
 
     def can_execute(self, context):
-        return all(x in context for x in self.matcher.vars)
+        return all(x in context for x in self.vars)
 
     def execute(self, context):
         return self.matcher.match_context(self.self_object, context.copy())
