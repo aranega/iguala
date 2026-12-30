@@ -86,6 +86,9 @@ There is different kind of paths:
     * creating a named rec. path is done by using the `*` or `+` operator after a name, e.g: `foo*` expresses that `foo` needs to be followed 0 or many times and `foo+` expresses that `foo` needs to be followed 1 or many times.
 * **children recursive paths**: they express the recursive navigation of all "instance variable" of an object.
     * creating a children rec. path is done by using `*` alone, e.g: `*` means all the "children" (the instance variable of the object/keys of the dict) and their children.
+* **wildcard direct paths**: they express a direct connection between objects without naming explicitally the relationship (e.g: "any of the direct connection from this object to another")
+* **excluding paths**: they express a path towards any direct relationship excluding a specific relation from them (e.g: "any of the direct connection from this object to another excluding this connection").
+  * creatin an excluding path is done by using `!` in front of the relationship to exclude, e.g: `!parent` means "all the direct paths excluding `parent`.
 
 Those operators can be composed with `>`.
 For examples:
@@ -93,6 +96,7 @@ For examples:
 * `bar>foo>*` means "`bar` then `foo` then all the children recursively"
 * `*>foo` means "all the children recursively then `foo`" (if `foo` exists for each object)
 * `child*>name` means "follow `child` recursively and get `name` each time"
+* `!parent*` means "follow all the direct relationship from object to object recursively, but excluding `parent` each time
 * ...
 
 ### Wildcards/variables
@@ -110,6 +114,7 @@ Wildcards/variables stores information and checks if the same information appear
 There is few pattern operators.
 
 * `match(...)` with a type as parameter matches exactly a type, e.g: `match(A) % {}` means, match an instance of `A` (but not subclasses).
+  * `match(...)` also supports multiple parameter, e.g: `match(A, B)['name': 'foo']` means, match an instance of `A` or `B` that have `name` property that is equals to `foo`. The same can be achieved also using union type: `match(A | B)['name': 'foo']`. This allows you to consider the same "configuration" for various types.
 * `~` used in front of an object matcher expresses "and all its subclasses", e.g: `~match(object) % {}` means, match an instance of `object` or from its subclasses.
 * `matcher[...]` with slices as indexes which expresses the properties of an object, e.g: `match(A)['name': 'foo']` means, match an instance of `A` where the `name` equals `foo`.
 * `%` with a dictionnary on its right expresses the properties of an object, e.g: `match(A) % {'name': 'foo'}` means, match an instance of `A` where the `name` equals `foo`.
@@ -242,11 +247,27 @@ print(result)
 print(result.bindings[0]['value'])
 # displays: 3
 
-print(pattern.match(a2))
+result = pattern.match(a2)
+print(result)
 # displays: <True - [{'value': 4}]>
 print(result.bindings[0]['value'])
 # displays: 4
 ```
+
+There is a convenient way of accessing a specific varible and get its value in all the contexts using the access to dict syntax.
+This allows you to get a list of the value of a variable in each context.
+You can also add a specific list type to create a result of this collection type instead of a pure list.
+
+```python
+# considering the previous example
+result = pattern.match(a1)
+print(result["value"])
+# displays: [3]
+
+print(result["value"::set])
+# displays: {3}
+```
+
 
 Each right side of the property dictionnary that starts with an `@` means that it's a variable.
 If the name is found again in the pattern, then, it means that the data needs to have the same value for those variable in those positions.

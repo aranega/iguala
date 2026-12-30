@@ -1,5 +1,4 @@
 from collections.abc import MutableMapping
-import itertools
 from re import compile
 from types import LambdaType
 
@@ -7,7 +6,7 @@ from .helpers import flat
 from .paths import as_path
 
 
-class MatcherResult(object):
+class MatcherResult:
     def __init__(self):
         self.contexts = []
 
@@ -25,8 +24,8 @@ class MatcherResult(object):
             )
             for c in self.contexts:
                 for bc in c.delayed_matchers:
-                    missing_vars = set(bc.matcher.vars) - set(c.bindings)
-                    code = bc.matcher.fun.__code__
+                    missing_vars = set(bc.vars) - set(c.bindings)
+                    code = bc.fun.__code__
                     file = code.co_filename
                     line = code.co_firstlineno
                     print(
@@ -36,6 +35,17 @@ class MatcherResult(object):
     @property
     def bindings(self):
         return [c.bindings for c in self.contexts]
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return key.step(
+                [
+                    binding[key.start]
+                    for binding in self.bindings
+                    if key.start in binding
+                ]
+            )
+        return [binding[key] for binding in self.bindings if key in binding]
 
     def __str__(self):
         return f"<{self.is_match} - {self.bindings}>"
@@ -56,13 +66,11 @@ class Context(MutableMapping):
 
     def __setitem__(self, key, value):
         self.bindings[key] = value
-        ctx = []
         for gencontext in tuple(self.delayed_matchers):
             if gencontext.can_execute(self):
-                ctx.extend(gencontext.execute(self))
                 self.delayed_matchers.remove(gencontext)
-        if any(not c.is_match for c in ctx):
-            self.is_match = property(lambda self: False)
+                if not any(c.is_match for c in gencontext.execute(self)):
+                    self.is_match = not self.truth
 
     def __delitem__(self, key):
         del self.bindings[key]
@@ -81,6 +89,9 @@ class Context(MutableMapping):
     def is_match(self, value):
         self._is_match = value
 
+    def delayed_since(self, origin):
+        return [d for d in self.delayed_matchers if d not in origin.delayed_matchers]
+
     def copy(self):
         instance = self.__class__(self.truth)
         instance.bindings.update(self.bindings)
@@ -88,13 +99,30 @@ class Context(MutableMapping):
         return instance
 
 
-class Matcher(object):
+class Matcher:
     def as_matcher(self):
         return self
 
     @property
-    def is_collection_matcher(self):
+    def is_collection_matcher(self) -> bool:
         return False
+
+    def matches_whole_collection(self, context):
+        return self.is_collection_matcher
+
+    def is_premature(self, context) -> bool:
+        return False
+
+    def match_values(self, values, context):
+        whole = self.matches_whole_collection(context)
+        if whole is None:
+            raise TypeError(
+                "'|' between a list pattern and another pattern is ambiguous inside "
+                "is_not(...), '@' or a lambda, apply them to each side of the '|'"
+            )
+        if whole:
+            return self.match_context(values, context.copy())
+        return flat([self.match_context(v, context.copy()) for v in values])
 
     @property
     def is_list_wildcard(self):
@@ -123,7 +151,7 @@ class Matcher(object):
         return self.match(other)
 
 
-class extended(object):
+class extended:
     def __init__(self, o):
         self.o = o
         self.result = None
@@ -141,16 +169,30 @@ class SaveNodeMatcher(Matcher):
         self.alias = alias
         self.matcher = matcher
 
+    def __rmatmul__(self, other):
+        return SaveNodeMatcher(self.alias, as_matcher(other))
+
     @property
     def is_collection_matcher(self):
         return self.matcher.is_collection_matcher
+
+    def matches_whole_collection(self, context):
+        return self.matcher.matches_whole_collection(context)
+
+    def is_premature(self, context):
+        return self.matcher.is_premature(context)
 
     @property
     def is_list_wildcard(self):
         return self.matcher.is_list_wildcard
 
     def match_context(self, obj, context):
-        context[self.alias] = obj
+        if self.alias not in context:
+            context[self.alias] = obj
+        elif context[self.alias] != obj:
+            context.is_match = False
+        if not context.is_match:
+            return [context]
         return self.matcher.match_context(obj, context)
 
 
@@ -172,8 +214,7 @@ class LiteralMatcher(Matcher):
         return [context]
 
 
-class LogicalMatcher(Matcher):
-    ...
+class LogicalMatcher(Matcher): ...
 
 
 class NotMatcher(Matcher):
@@ -184,11 +225,31 @@ class NotMatcher(Matcher):
     def is_collection_matcher(self):
         return self.matcher.is_collection_matcher
 
+    def matches_whole_collection(self, context):
+        return self.matcher.matches_whole_collection(context)
+
+    def is_premature(self, context):
+        return (
+            isinstance(self.matcher, WildcardMatcher)
+            and not self.matcher.is_anonymous
+            and self.matcher.alias not in context
+        )
+
     def match_context(self, obj, context):
         truth = not context.truth
+        origin = context.copy()
         contexts = self.matcher.match_context(obj, context)
         if not contexts:
             return [context]
+        matches = [c for c in contexts if c.is_match]
+        if matches and all(c.delayed_since(origin) for c in matches):
+            delayed = [(c, d) for c in matches for d in c.delayed_since(origin)]
+            missing_vars = {v for c, d in delayed for v in d.vars if v not in c}
+            fun = delayed[0][1].fun
+            origin.delayed_matchers.append(
+                BoundMatcherGenerator(self, obj, missing_vars, fun)
+            )
+            return [origin]
         contexts = [c for c in contexts if c.is_match is truth]
         for c in contexts:
             c.is_match = not truth
@@ -200,46 +261,70 @@ class OrMatcher(Matcher):
         self.left = left
         self.right = right
 
+    def matches_whole_collection(self, context):
+        left = self.left.matches_whole_collection(context)
+        right = self.right.matches_whole_collection(context)
+        return left if left == right else None
+
+    def match_values(self, values, context):
+        if self.matches_whole_collection(context) is not None:
+            return super().match_values(values, context)
+        left_contexts = self.left.match_values(values, context)
+        return left_contexts + self.right.match_values(values, context)
+
     def match_context(self, obj, context):
         left_contexts = self.left.match_context(obj, context.copy())
         right_contexts = self.right.match_context(obj, context.copy())
         return [c for c in left_contexts + right_contexts if c.is_match]
 
 
-class KeyValueMatcher(object):
+class KeyValueMatcher:
     def match_context(self, obj, context):
         context.is_match = True
-        new_contexts = [context]
-        for path, matcher in self.properties:
-            results = []
-            for context in new_contexts:
-                if matcher.is_collection_matcher:
-                    cpy = context.copy()
-                    results.extend(matcher.match_context(path.resolve_from(obj), cpy))
-                else:
-                    results.extend(
-                        flat(
-                            [
-                                matcher.match_context(o, context.copy())
-                                for o in path.resolve_from(obj)
-                            ]
-                        )
-                    )
-            new_contexts = [c for c in results if c.is_match]
-        return new_contexts
+        return self.match_properties(obj, context, list(self.properties))
+
+    def is_premature(self, context):
+        return any(matcher.is_premature(context) for _, matcher in self.properties)
+
+    def match_properties(self, obj, context, properties):
+        if not properties:
+            return [context]
+        fallback = None
+        for i, (path, matcher) in enumerate(properties):
+            if matcher.is_premature(context):
+                continue
+            contexts = self.match_property(obj, context, path, matcher)
+            if not any(c.delayed_since(context) for c in contexts):
+                break
+            fallback = fallback or (i, contexts)
+        else:
+            attempts = (
+                (i, self.match_property(obj, context, *prop))
+                for i, prop in enumerate(properties)
+            )
+            i, contexts = fallback or next((a for a in attempts if a[1]), (0, []))
+        remaining = properties[:i] + properties[i + 1 :]
+        return [
+            result
+            for c in contexts
+            for result in self.match_properties(obj, c, remaining)
+        ]
+
+    def match_property(self, obj, context, path, matcher):
+        contexts = matcher.match_values(path.resolve_from(obj), context)
+        return [c for c in contexts if c.is_match]
 
 
 class ObjectMatcher(KeyValueMatcher, Matcher):
-    def __init__(self, cls, properties=None, subclassmatch=False):
+    def __init__(self, classes, properties=None, subclassmatch=False):
         self.properties = properties
-        self.cls = cls
+        self.classes = classes
         self.subclassmatch = subclassmatch
 
     def match_context(self, obj, context):
-        sametype = (
-            isinstance(obj, self.cls)
-            if self.subclassmatch
-            else obj.__class__ == self.cls
+        sametype = any(
+            isinstance(obj, cls) if self.subclassmatch else obj.__class__ == cls
+            for cls in self.classes
         )
         if not sametype:
             context.is_match = False
@@ -285,7 +370,9 @@ class LambdaBasedMatcher(Matcher):
         try:
             kwargs = {k: context[k] for k in self.vars}
         except KeyError:
-            context.delayed_matchers.append(BoundMatcherGenerator(self, context, obj))
+            context.delayed_matchers.append(
+                BoundMatcherGenerator(self, obj, self.vars, self.fun)
+            )
             return [context]
         if self.has_self:
             kwargs[self.__self__] = obj
@@ -293,6 +380,12 @@ class LambdaBasedMatcher(Matcher):
 
 
 class MatcherGenerator(LambdaBasedMatcher):
+    def matches_whole_collection(self, context):
+        if self.has_self or any(var not in context for var in self.vars):
+            return False
+        generated = as_matcher(self.fun(**{var: context[var] for var in self.vars}))
+        return generated.matches_whole_collection(context)
+
     def execute(self, obj, context, kwargs):
         return as_matcher(self.fun(**kwargs)).match_context(obj, context)
 
@@ -303,14 +396,15 @@ class ConditionalMatcher(LambdaBasedMatcher):
         return [context]
 
 
-class BoundMatcherGenerator(object):
-    def __init__(self, matcher, context, self_object):
+class BoundMatcherGenerator:
+    def __init__(self, matcher, self_object, vars, fun):
         self.matcher = matcher
-        self.context = context
         self.self_object = self_object
+        self.vars = vars
+        self.fun = fun
 
     def can_execute(self, context):
-        return all(x in context for x in self.matcher.vars)
+        return all(x in context for x in self.vars)
 
     def execute(self, context):
         return self.matcher.match_context(self.self_object, context.copy())
@@ -378,194 +472,49 @@ class ListWildcardMatcher(WildcardMatcher):
 class SequenceMatcher(Matcher):
     def __init__(self, sequence):
         self.sequence = [as_matcher(m) for m in sequence]
+        # minimal number of elements needed by the patterns that follow each pattern
+        self.following_sizes = []
+        size = 0
+        for matcher in reversed(self.sequence):
+            self.following_sizes.insert(0, size)
+            size += not matcher.is_list_wildcard
 
     @property
     def is_collection_matcher(self):
         return True
 
     def match_context(self, obj, context):
-        results = []
         try:
-            cursor = Cursor(self.sequence, obj, context)
-        except Exception:
-            return results
-        while cursor.has_next:
-            found_combination = False
-            while not found_combination and cursor.has_next:
-                found_combination = self.match_next(obj, cursor, context)
-            if found_combination:
-                results.extend(cursor.contexts_for_current_pattern())
-                cursor.forward = False
+            size = len(obj)
+        except TypeError:
+            return []
+        results = []
+        stack = [iter([(0, context)])]
+        while stack:
+            start, current = next(stack[-1], (None, None))
+            if current is None:
+                stack.pop()
+            elif len(stack) <= len(self.sequence):
+                stack.append(self.match_from(len(stack) - 1, obj, start, current))
+            elif start == size:
+                results.append(current)
         return results
 
-    def match_next(self, collection, cursor, context):
-        contexts = [c.copy() for c in cursor.contexts_for_current_pattern()]
-        if cursor.forward:
-            if cursor.pattern_cursor >= cursor.pattern_size:
-                if cursor.subject_cursor >= cursor.subject_size:
-                    return True
-                cursor.set_backward()
-                cursor.decrement_pattern_cursor()
-                cursor.clear_contexts_for_current_pattern()
-        else:
-            if cursor.pattern_cursor >= cursor.pattern_size:
-                cursor.decrement_pattern_cursor()
-                cursor.decrement_subject_cursor()
-        if cursor.pattern_cursor < 0 or cursor.subject_cursor < 0:
-            cursor.has_next = False
-            return False
-        pattern = self.sequence[cursor.pattern_cursor]
-        if not pattern.is_list_wildcard:
-            if cursor.forward and cursor.subject_cursor < cursor.subject_size:
-                cursor.reset_has_next_current_pattern()
-                cursor.clear_contexts_for_current_pattern()
-                new_contexts = flat(
-                    [
-                        pattern.match_context(collection[cursor.subject_cursor], c)
-                        for c in contexts
-                    ]
-                )
-                if any(c.is_match for c in new_contexts):
-                    cursor.set_has_next_current_pattern()
-                    contexts = [c for c in new_contexts if c.is_match]
-                    cursor.add_contexts_to_pattern(contexts)
-                    cursor.increment_pattern_cursor()
-                    cursor.increment_subject_cursor()
-                else:
-                    cursor.decrement_pattern_cursor()
-                    cursor.set_backward()
-            else:
-                if cursor.subject_cursor < cursor.subject_size:
-                    new_contexts = flat(
-                        [
-                            pattern.match_context(collection[cursor.subject_cursor], c)
-                            for c in contexts
-                        ]
-                    )
-                    if cursor.has_next_current_pattern() and any(
-                        c.is_match for c in new_contexts
-                    ):
-                        contexts = [c for c in new_contexts if c.is_match]
-                        cursor.reset_has_next_current_pattern()
-                        cursor.add_contexts_to_pattern(contexts)
-                        cursor.increment_pattern_cursor()
-                        cursor.increment_subject_cursor()
-                        cursor.set_forward()
-                    else:
-                        cursor.decrement_pattern_cursor()
-                        cursor.decrement_subject_cursor()
-                        cursor.set_backward()
-                else:
-                    cursor.decrement_pattern_cursor()
-                    cursor.decrement_subject_cursor()
-                    cursor.set_backward()
-        else:
-            if cursor.forward:
-                cursor.lv_starts[cursor.pattern_cursor] = cursor.subject_cursor
-                if cursor.pattern_cursor == (cursor.pattern_size - 1):
-                    cursor.lv_lengths[cursor.pattern_cursor] = max(
-                        cursor.subject_size - cursor.subject_cursor, 0
-                    )
-                else:
-                    cursor.lv_lengths[cursor.pattern_cursor] = cursor.lv_min_lenghts[
-                        cursor.pattern_cursor
-                    ]
-            else:
-                cursor.lv_lengths[cursor.pattern_cursor] += 1
-                cursor.set_forward()
-                cursor.clear_contexts_for_current_pattern()
-            length = cursor.lv_lengths[cursor.pattern_cursor]
-            start = cursor.lv_starts[cursor.pattern_cursor]
-            min = cursor.lv_min_lenghts[cursor.pattern_cursor]
-            _max = cursor.lv_max_lenghts[cursor.pattern_cursor]
+    def match_from(self, index, obj, start, context):
+        pattern = self.sequence[index]
+        for end in self.possible_ends(index, start, len(obj)):
+            value = obj[start:end] if pattern.is_list_wildcard else obj[start]
+            for c in pattern.match_context(value, context.copy()):
+                if c.is_match:
+                    yield end, c
 
-            if length > _max or (start + length) >= (cursor.subject_size + 1):
-                cursor.subject_cursor = start
-                cursor.set_backward()
-                cursor.lv_lengths[cursor.pattern_cursor] = 0
-                cursor.decrement_pattern_cursor()
-                cursor.clear_contexts_for_current_pattern()
-            else:
-                subjects = collection[start : start + length]
-                contexts = flat([pattern.match_context(subjects, c) for c in contexts])
-                if any(c.is_match for c in contexts):
-                    contexts = [c for c in contexts if c.is_match]
-                    cursor.add_contexts_to_pattern(contexts)
-                    cursor.increment_pattern_cursor()
-                    cursor.subject_cursor = start + length
-                else:
-                    cursor.set_backward()
-                    cursor.lv_lengths[cursor.pattern_cursor] = 0
-                    cursor.decrement_pattern_cursor()
-        return False
-
-
-class Cursor(object):
-    def __init__(self, matcher_sequence, sequence, original_context):
-        self.subject_size = len(sequence)
-        self.pattern_size = len(matcher_sequence)
-        self.lv_starts = [None] * self.pattern_size
-        self.lv_lengths = [None] * self.pattern_size
-        self.lv_min_lenghts = [None] * self.pattern_size
-        self.lv_max_lenghts = [None] * self.pattern_size
-        self.subject_cursor = 0
-        self.pattern_cursor = 0
-        self.wildcard_pos = [
-            i for i, m in enumerate(matcher_sequence) if m.is_list_wildcard
-        ]
-        self.num_nonlistwildcard = self.pattern_size - len(self.wildcard_pos)
-        self.has_next = True
-        self.forward = True
-        self.orig_context = original_context
-        self.contexts = [[] for _ in range(self.pattern_size)]
-        self.pattern_has_next = [True] * self.pattern_size
-        for i in self.wildcard_pos:
-            self.lv_min_lenghts[i] = 0
-            self.lv_max_lenghts[i] = self.subject_size - self.num_nonlistwildcard
-            self.lv_starts[i] = 0
-            self.lv_lengths[i] = 0
-
-    def add_contexts_to_pattern(self, contexts):
-        self.contexts[self.pattern_cursor].extend(contexts)
-
-    def clear_contexts_for_current_pattern(self):
-        index = self.pattern_cursor
-        if index < 0:
-            return
-        self.contexts[index].clear()
-
-    def contexts_for_current_pattern(self):
-        index = self.pattern_cursor - 1
-        if index < 0:
-            return [self.orig_context]
-        return self.contexts[index]
-
-    def decrement_pattern_cursor(self):
-        self.pattern_cursor -= 1
-
-    def decrement_subject_cursor(self):
-        self.subject_cursor -= 1
-
-    def has_next_current_pattern(self):
-        return self.pattern_has_next[self.pattern_cursor]
-
-    def increment_pattern_cursor(self):
-        self.pattern_cursor += 1
-
-    def increment_subject_cursor(self):
-        self.subject_cursor += 1
-
-    def reset_has_next_current_pattern(self):
-        self.pattern_has_next[self.pattern_cursor] = True
-
-    def set_backward(self):
-        self.forward = False
-
-    def set_forward(self):
-        self.forward = True
-
-    def set_has_next_current_pattern(self):
-        self.pattern_has_next[self.pattern_cursor] = False
+    def possible_ends(self, index, start, size):
+        last = size - self.following_sizes[index]
+        if not self.sequence[index].is_list_wildcard:
+            return range(start + 1, min(start + 1, last) + 1)
+        if index == len(self.sequence) - 1:
+            return range(size, size + 1)
+        return range(start, last + 1)
 
 
 def as_matcher(obj):
@@ -580,7 +529,7 @@ def as_matcher(obj):
         return LiteralMatcher(obj)
     if obj is Ellipsis:
         return ListWildcardMatcher("")
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return SequenceMatcher(obj)
     if isinstance(obj, dict):
         return DictMatcher(obj)
@@ -589,10 +538,14 @@ def as_matcher(obj):
     if isinstance(obj, range):
         return RangeMatcher(obj)
     if isinstance(obj, type):
-        return ObjectMatcher(obj, {})
-    return obj.as_matcher()
+        return ObjectMatcher([obj], {})
+    try:
+        return obj.as_matcher()
+    except AttributeError:
+        return IdentityMatcher(obj)
 
 
 cond = ConditionalMatcher
 regex = RegexMatcher
 is_ = IdentityMatcher
+save_as = lambda alias: SaveNodeMatcher(alias, None)

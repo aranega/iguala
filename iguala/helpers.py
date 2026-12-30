@@ -1,12 +1,29 @@
 from collections.abc import MutableSet
 from itertools import chain
 
+try:
+    from types import UnionType
+
+    def is_union(o):
+        return isinstance(o, UnionType)
+
+except ImportError:
+    from typing import Union, get_origin
+
+    def is_union(o):
+        return get_origin(o) is Union
+
 
 class match(object):
-    def __init__(self, cls):
+    def __init__(self, cls, *classes):
         from .matchers import ObjectMatcher
 
-        self.matcher = ObjectMatcher(cls)
+        if is_union(cls):
+            all_classes = cls.__args__
+        else:
+            all_classes = [cls, *classes]
+
+        self.matcher = ObjectMatcher(all_classes)
         self.matcher.properties = {}
 
     def __mod__(self, properties):
