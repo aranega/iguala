@@ -6,7 +6,7 @@ from .helpers import flat
 from .paths import as_path
 
 
-class MatcherResult(object):
+class MatcherResult:
     def __init__(self):
         self.contexts = []
 
@@ -83,9 +83,6 @@ class Context(MutableMapping):
     def __len__(self):
         return len(self.bindings)
 
-    def replace(self, alias, value):
-        self.bindings[alias] = value
-
     @property
     def is_match(self):
         return self._is_match is self.truth
@@ -101,7 +98,7 @@ class Context(MutableMapping):
         return instance
 
 
-class Matcher(object):
+class Matcher:
     def as_matcher(self):
         return self
 
@@ -109,9 +106,8 @@ class Matcher(object):
     def is_collection_matcher(self) -> bool:
         return False
 
-    @property
-    def has_matcher_generator(self) -> bool:
-        return False
+    def matches_whole_collection(self, context) -> bool:
+        return self.is_collection_matcher
 
     @property
     def is_list_wildcard(self):
@@ -140,7 +136,7 @@ class Matcher(object):
         return self.match(other)
 
 
-class extended(object):
+class extended:
     def __init__(self, o):
         self.o = o
         self.result = None
@@ -159,20 +155,17 @@ class SaveNodeMatcher(Matcher):
         self.matcher = matcher
 
     @property
-    def has_matcher_generator(self):
-        return self.matcher.has_matcher_generator
-
-    @property
     def is_collection_matcher(self):
         return self.matcher.is_collection_matcher
+
+    def matches_whole_collection(self, context):
+        return self.matcher.matches_whole_collection(context)
 
     @property
     def is_list_wildcard(self):
         return self.matcher.is_list_wildcard
 
     def match_context(self, obj, context):
-        if self.has_matcher_generator:
-            self.matcher.delay_alias_binding(obj, self.alias)
         context[self.alias] = obj
         return self.matcher.match_context(obj, context)
 
@@ -206,6 +199,9 @@ class NotMatcher(Matcher):
     def is_collection_matcher(self):
         return self.matcher.is_collection_matcher
 
+    def matches_whole_collection(self, context):
+        return self.matcher.matches_whole_collection(context)
+
     def match_context(self, obj, context):
         truth = not context.truth
         contexts = self.matcher.match_context(obj, context)
@@ -228,14 +224,14 @@ class OrMatcher(Matcher):
         return [c for c in left_contexts + right_contexts if c.is_match]
 
 
-class KeyValueMatcher(object):
+class KeyValueMatcher:
     def match_context(self, obj, context):
         context.is_match = True
         new_contexts = [context]
         for path, matcher in self.properties:
             results = []
             for context in new_contexts:
-                if matcher.is_collection_matcher or matcher.has_matcher_generator:
+                if matcher.matches_whole_collection(context):
                     cpy = context.copy()
                     results.extend(matcher.match_context(path.resolve_from(obj), cpy))
                 else:
@@ -301,10 +297,6 @@ class LambdaBasedMatcher(Matcher):
             self.vars.remove(self.__self__)
         else:
             self.has_self = False
-        self.delayed_alias_bindings = {}
-
-    def delay_alias_binding(self, value, alias):
-        self.delayed_alias_bindings[alias] = value
 
     def match_context(self, obj, context):
         try:
@@ -318,23 +310,14 @@ class LambdaBasedMatcher(Matcher):
 
 
 class MatcherGenerator(LambdaBasedMatcher):
-    @property
-    def has_matcher_generator(self):
-        return True
+    def matches_whole_collection(self, context):
+        if self.has_self or any(var not in context for var in self.vars):
+            return False
+        generated = as_matcher(self.fun(**{var: context[var] for var in self.vars}))
+        return generated.matches_whole_collection(context)
 
     def execute(self, obj, context, kwargs):
-        resolved = as_matcher(self.fun(**kwargs))
-
-        for alias, o in self.delayed_alias_bindings.items():
-            if not resolved.is_collection_matcher:
-                context.replace(alias, o[0])
-
-        if resolved.is_collection_matcher:
-            cpy = context.copy()
-            results = resolved.match_context(obj, cpy)
-        else:
-            results = flat([resolved.match_context(o, context.copy()) for o in obj])
-        return results
+        return as_matcher(self.fun(**kwargs)).match_context(obj, context)
 
 
 class ConditionalMatcher(LambdaBasedMatcher):
@@ -343,7 +326,7 @@ class ConditionalMatcher(LambdaBasedMatcher):
         return [context]
 
 
-class BoundMatcherGenerator(object):
+class BoundMatcherGenerator:
     def __init__(self, matcher, context, self_object):
         self.matcher = matcher
         self.context = context
@@ -353,7 +336,7 @@ class BoundMatcherGenerator(object):
         return all(x in context for x in self.matcher.vars)
 
     def execute(self, context):
-        return self.matcher.match_context(self.self_object, context)
+        return self.matcher.match_context(self.self_object, context.copy())
 
 
 class RegexMatcher(Matcher):
@@ -535,12 +518,10 @@ class SequenceMatcher(Matcher):
                     cursor.subject_cursor = start + length
                 else:
                     cursor.set_backward()
-                    cursor.lv_lengths[cursor.pattern_cursor] = 0
-                    cursor.decrement_pattern_cursor()
         return False
 
 
-class Cursor(object):
+class Cursor:
     def __init__(self, matcher_sequence, sequence, original_context):
         self.subject_size = len(sequence)
         self.pattern_size = len(matcher_sequence)
@@ -629,7 +610,7 @@ def as_matcher(obj):
     if isinstance(obj, range):
         return RangeMatcher(obj)
     if isinstance(obj, type):
-        return ObjectMatcher(obj, {})
+        return ObjectMatcher([obj], {})
     try:
         return obj.as_matcher()
     except AttributeError:
