@@ -471,7 +471,13 @@ def test_resolve_unexisting():
 def test_resolve_wildcard_path():
     p = as_path("_")
 
-    assert p.resolve_from(obj_test) == [4, 8, obj_test.name, obj_test.inner, *obj_test.inner_list]
+    assert p.resolve_from(obj_test) == [
+        4,
+        8,
+        obj_test.name,
+        obj_test.inner,
+        *obj_test.inner_list,
+    ]
 
 
 def test_resolve_named_path_excluding():

@@ -31,33 +31,20 @@ def test_simple_match():
 
 
 def test_simple_match_object():
-    pattern = match(ATest)[
-        'x': as_matcher(4) | 5 | 6,
-        'y': as_matcher(5) | 8
-    ]
+    pattern = match(ATest)["x" : as_matcher(4) | 5 | 6, "y" : as_matcher(5) | 8]
 
-
-    pattern = match(ATest)[
-        'x': as_matcher(9) | 5 | 6,
-        'y': as_matcher(5) | 8
-    ]
+    pattern = match(ATest)["x" : as_matcher(9) | 5 | 6, "y" : as_matcher(5) | 8]
     assert not pattern.match(obj_test)
 
     pattern = match(ATest)[
-        '*': match(InnerTest)[
-            'name': as_matcher('foo.foo') | 'foo.foo.bar'
-        ],
-        '*': match(InnerTest)[
-            'value': as_matcher(55) | 2
-        ]
+        "*" : match(InnerTest)["name" : as_matcher("foo.foo") | "foo.foo.bar"],
+        "*" : match(InnerTest)["value" : as_matcher(55) | 2],
     ]
     assert pattern.match(obj_test)
 
-
     pattern = match(ATest)[
-        '*': match(InnerTest)[
-            'name': as_matcher('foo.foo') | 'foo.foo.bar',
-            'value': as_matcher(55) | 1
+        "*" : match(InnerTest)[
+            "name" : as_matcher("foo.foo") | "foo.foo.bar", "value" : as_matcher(55) | 1
         ],
     ]
     assert pattern.match(obj_test2)

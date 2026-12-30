@@ -469,192 +469,49 @@ class ListWildcardMatcher(WildcardMatcher):
 class SequenceMatcher(Matcher):
     def __init__(self, sequence):
         self.sequence = [as_matcher(m) for m in sequence]
+        # minimal number of elements needed by the patterns that follow each pattern
+        self.following_sizes = []
+        size = 0
+        for matcher in reversed(self.sequence):
+            self.following_sizes.insert(0, size)
+            size += not matcher.is_list_wildcard
 
     @property
     def is_collection_matcher(self):
         return True
 
     def match_context(self, obj, context):
-        results = []
         try:
-            cursor = Cursor(self.sequence, obj, context)
-        except Exception:
-            return results
-        while cursor.has_next:
-            found_combination = False
-            while not found_combination and cursor.has_next:
-                found_combination = self.match_next(obj, cursor, context)
-            if found_combination:
-                results.extend(cursor.contexts_for_current_pattern())
-                cursor.forward = False
+            size = len(obj)
+        except TypeError:
+            return []
+        results = []
+        stack = [iter([(0, context)])]
+        while stack:
+            start, current = next(stack[-1], (None, None))
+            if current is None:
+                stack.pop()
+            elif len(stack) <= len(self.sequence):
+                stack.append(self.match_from(len(stack) - 1, obj, start, current))
+            elif start == size:
+                results.append(current)
         return results
 
-    def match_next(self, collection, cursor, context):
-        contexts = [c.copy() for c in cursor.contexts_for_current_pattern()]
-        if cursor.forward:
-            if cursor.pattern_cursor >= cursor.pattern_size:
-                if cursor.subject_cursor >= cursor.subject_size:
-                    return True
-                cursor.set_backward()
-                cursor.decrement_pattern_cursor()
-                cursor.clear_contexts_for_current_pattern()
-        else:
-            if cursor.pattern_cursor >= cursor.pattern_size:
-                cursor.decrement_pattern_cursor()
-                cursor.decrement_subject_cursor()
-        if cursor.pattern_cursor < 0 or cursor.subject_cursor < 0:
-            cursor.has_next = False
-            return False
-        pattern = self.sequence[cursor.pattern_cursor]
-        if not pattern.is_list_wildcard:
-            if cursor.forward and cursor.subject_cursor < cursor.subject_size:
-                cursor.reset_has_next_current_pattern()
-                cursor.clear_contexts_for_current_pattern()
-                new_contexts = flat(
-                    [
-                        pattern.match_context(collection[cursor.subject_cursor], c)
-                        for c in contexts
-                    ]
-                )
-                if any(c.is_match for c in new_contexts):
-                    cursor.set_has_next_current_pattern()
-                    contexts = [c for c in new_contexts if c.is_match]
-                    cursor.add_contexts_to_pattern(contexts)
-                    cursor.increment_pattern_cursor()
-                    cursor.increment_subject_cursor()
-                else:
-                    cursor.decrement_pattern_cursor()
-                    cursor.set_backward()
-            else:
-                if cursor.subject_cursor < cursor.subject_size:
-                    new_contexts = flat(
-                        [
-                            pattern.match_context(collection[cursor.subject_cursor], c)
-                            for c in contexts
-                        ]
-                    )
-                    if cursor.has_next_current_pattern() and any(
-                        c.is_match for c in new_contexts
-                    ):
-                        contexts = [c for c in new_contexts if c.is_match]
-                        cursor.reset_has_next_current_pattern()
-                        cursor.add_contexts_to_pattern(contexts)
-                        cursor.increment_pattern_cursor()
-                        cursor.increment_subject_cursor()
-                        cursor.set_forward()
-                    else:
-                        cursor.decrement_pattern_cursor()
-                        cursor.decrement_subject_cursor()
-                        cursor.set_backward()
-                else:
-                    cursor.decrement_pattern_cursor()
-                    cursor.decrement_subject_cursor()
-                    cursor.set_backward()
-        else:
-            if cursor.forward:
-                cursor.lv_starts[cursor.pattern_cursor] = cursor.subject_cursor
-                if cursor.pattern_cursor == (cursor.pattern_size - 1):
-                    cursor.lv_lengths[cursor.pattern_cursor] = max(
-                        cursor.subject_size - cursor.subject_cursor, 0
-                    )
-                else:
-                    cursor.lv_lengths[cursor.pattern_cursor] = cursor.lv_min_lenghts[
-                        cursor.pattern_cursor
-                    ]
-            else:
-                cursor.lv_lengths[cursor.pattern_cursor] += 1
-                cursor.set_forward()
-                cursor.clear_contexts_for_current_pattern()
-            length = cursor.lv_lengths[cursor.pattern_cursor]
-            start = cursor.lv_starts[cursor.pattern_cursor]
-            min = cursor.lv_min_lenghts[cursor.pattern_cursor]
-            _max = cursor.lv_max_lenghts[cursor.pattern_cursor]
+    def match_from(self, index, obj, start, context):
+        pattern = self.sequence[index]
+        for end in self.possible_ends(index, start, len(obj)):
+            value = obj[start:end] if pattern.is_list_wildcard else obj[start]
+            for c in pattern.match_context(value, context.copy()):
+                if c.is_match:
+                    yield end, c
 
-            if length > _max or (start + length) >= (cursor.subject_size + 1):
-                cursor.subject_cursor = start
-                cursor.set_backward()
-                cursor.lv_lengths[cursor.pattern_cursor] = 0
-                cursor.decrement_pattern_cursor()
-                cursor.clear_contexts_for_current_pattern()
-            else:
-                subjects = collection[start : start + length]
-                contexts = flat([pattern.match_context(subjects, c) for c in contexts])
-                if any(c.is_match for c in contexts):
-                    contexts = [c for c in contexts if c.is_match]
-                    cursor.add_contexts_to_pattern(contexts)
-                    cursor.increment_pattern_cursor()
-                    cursor.subject_cursor = start + length
-                else:
-                    cursor.set_backward()
-        return False
-
-
-class Cursor:
-    def __init__(self, matcher_sequence, sequence, original_context):
-        self.subject_size = len(sequence)
-        self.pattern_size = len(matcher_sequence)
-        self.lv_starts = [None] * self.pattern_size
-        self.lv_lengths = [None] * self.pattern_size
-        self.lv_min_lenghts = [None] * self.pattern_size
-        self.lv_max_lenghts = [None] * self.pattern_size
-        self.subject_cursor = 0
-        self.pattern_cursor = 0
-        self.wildcard_pos = [
-            i for i, m in enumerate(matcher_sequence) if m.is_list_wildcard
-        ]
-        self.num_nonlistwildcard = self.pattern_size - len(self.wildcard_pos)
-        self.has_next = True
-        self.forward = True
-        self.orig_context = original_context
-        self.contexts = [[] for _ in range(self.pattern_size)]
-        self.pattern_has_next = [True] * self.pattern_size
-        for i in self.wildcard_pos:
-            self.lv_min_lenghts[i] = 0
-            self.lv_max_lenghts[i] = self.subject_size - self.num_nonlistwildcard
-            self.lv_starts[i] = 0
-            self.lv_lengths[i] = 0
-
-    def add_contexts_to_pattern(self, contexts):
-        self.contexts[self.pattern_cursor].extend(contexts)
-
-    def clear_contexts_for_current_pattern(self):
-        index = self.pattern_cursor
-        if index < 0:
-            return
-        self.contexts[index].clear()
-
-    def contexts_for_current_pattern(self):
-        index = self.pattern_cursor - 1
-        if index < 0:
-            return [self.orig_context]
-        return self.contexts[index]
-
-    def decrement_pattern_cursor(self):
-        self.pattern_cursor -= 1
-
-    def decrement_subject_cursor(self):
-        self.subject_cursor -= 1
-
-    def has_next_current_pattern(self):
-        return self.pattern_has_next[self.pattern_cursor]
-
-    def increment_pattern_cursor(self):
-        self.pattern_cursor += 1
-
-    def increment_subject_cursor(self):
-        self.subject_cursor += 1
-
-    def reset_has_next_current_pattern(self):
-        self.pattern_has_next[self.pattern_cursor] = True
-
-    def set_backward(self):
-        self.forward = False
-
-    def set_forward(self):
-        self.forward = True
-
-    def set_has_next_current_pattern(self):
-        self.pattern_has_next[self.pattern_cursor] = False
+    def possible_ends(self, index, start, size):
+        last = size - self.following_sizes[index]
+        if not self.sequence[index].is_list_wildcard:
+            return range(start + 1, min(start + 1, last) + 1)
+        if index == len(self.sequence) - 1:
+            return range(size, size + 1)
+        return range(start, last + 1)
 
 
 def as_matcher(obj):

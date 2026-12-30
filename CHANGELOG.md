@@ -11,6 +11,7 @@
 * The order of the properties in a pattern has no impact anymore on lambdas and on `is_not("@x")`.
 * `is_not(lambda ...)` now waits for the variables of the lambda.
 * Fix `|` between list patterns on a property. Mixing a list pattern and another pattern is refused inside `is_not(...)`, `@` or a lambda, as it is ambiguous.
+* New Cursor implementation relying on generator, which makes it faster.
 
 
 ## 0.5.2

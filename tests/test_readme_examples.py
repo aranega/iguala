@@ -2,8 +2,7 @@ from ast import Assign, ClassDef, FunctionDef, Module, arg, parse
 
 from iguala import match
 
-tree = parse(
-    """
+tree = parse("""
 class A(object):
     Z = 0
     def __init__(self, x, y=3):
@@ -21,8 +20,7 @@ class B(object):
             self.w = w
         else:
             self. w = -1
-"""
-)
+""")
 
 
 def test_match_all_cls():
