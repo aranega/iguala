@@ -7,6 +7,8 @@
 * Add support for many types in `match(...)`, e.g: `match(A, B)`, or `match(A | B)` with Python >= 3.10.
 * Add a convenient access to the values of a variable in all the results, e.g: `result["x"]`, or `result["x"::set]` to choose the type of the collection.
 * Add wildcard paths (`_`) and excluding paths, e.g: `!parent`.
+* Add support for tuples as sequence patterns, e.g: `("@x", 2)`.
+* Add `save_as` to store a value matched by a pattern that is not a matcher yet, e.g: `[1, 2] @ save_as("x")`.
 * Objects that are not matchers can be used directly in patterns, they are compared by identity.
 
 ### Changes

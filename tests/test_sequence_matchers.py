@@ -3,7 +3,7 @@ from typing import List, Union
 
 import pytest
 
-from iguala import as_matcher, cond, is_not, match
+from iguala import as_matcher, cond, is_not, match, save_as
 
 
 class A: ...
@@ -330,3 +330,27 @@ def test_or_of_sequence_and_element_in_property():
     for ambiguous in (is_not(either), either @ "t"):
         with pytest.raises(TypeError, match="ambiguous"):
             as_matcher({"tab": ambiguous}).match({"tab": [1, 5]})
+
+
+@pytest.mark.parametrize(
+    "pattern, data, expected",
+    [
+        (("@x", 2), (1, 2), [{"x": 1}]),
+        (("@x", 2), [1, 2], [{"x": 1}]),
+        (("@x", 2), (1, 3), []),
+        ((), (), [{}]),
+        ([..., ("@x", 0), ...], [("a", 0), ("b", 1)], [{"x": "a"}]),
+        ({"l": (1, ...)}, {"l": [1, 5]}, [{}]),
+    ],
+)
+def test_tuple_pattern(pattern, data, expected):
+    assert as_matcher(pattern).match(data).bindings == expected
+
+
+def test_save_as():
+    save = save_as("n")
+    three, items = 3 @ save, [1, "@x"] @ save
+    assert three.match(3).bindings == [{"n": 3}]
+    assert not three.match(4)
+    assert items.match([1, 2]).bindings == [{"n": [1, 2], "x": 2}]
+    assert ((lambda x: x + 1) @ save).match(5)

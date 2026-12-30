@@ -169,6 +169,9 @@ class SaveNodeMatcher(Matcher):
         self.alias = alias
         self.matcher = matcher
 
+    def __rmatmul__(self, other):
+        return SaveNodeMatcher(self.alias, as_matcher(other))
+
     @property
     def is_collection_matcher(self):
         return self.matcher.is_collection_matcher
@@ -526,7 +529,7 @@ def as_matcher(obj):
         return LiteralMatcher(obj)
     if obj is Ellipsis:
         return ListWildcardMatcher("")
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return SequenceMatcher(obj)
     if isinstance(obj, dict):
         return DictMatcher(obj)
